@@ -1,6 +1,6 @@
 import { clear, createStore } from "idb-keyval";
 
-// Job sites, hazards, photos and recent sheets are saved in MongoDB through the API now (src/data/api.js).
+// Job sites, hazards, photos and recent sheets are saved in the database through the API now (src/data/api.js).
 // This file keeps the photo shrinking and ids, and removes what older versions left on the device.
 
 // crypto.randomUUID() only exists over HTTPS or localhost, so it breaks when you

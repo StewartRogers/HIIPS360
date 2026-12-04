@@ -21,56 +21,73 @@
 //
 // A finished inspection is read-only (FEAT-7): DELETE and every PUT, PATCH and hazard or photo POST above answer
 // 423 for it and change nothing. Reading it, opening it and its photos still work.
+//
+// Every change is read, edit, write (changeJob below): the write only lands if the job's rev hasn't moved since the
+// read and it isn't finished, so a change that lands in between (another device, a finish) is never overwritten.
+// When rev has moved, the change is worked out again on the fresh copy.
 import { Router } from "express";
-import mongoose from "mongoose";
 import multer from "multer";
 import requireAuth from "../middleware/requireAuth.js";
-import Job, { LABEL_COLLATION, jobSheetIds } from "../models/Job.js";
+import { Jobs, toClient } from "../models/Job.js";
 import Photo from "../models/Photo.js";
 import { CHECKLIST_STATUSES, LIMITS, PHOTO_TYPES } from "../db/limits.js";
+import { newId, now } from "../db/values.js";
 import { getJobChecklist, getSheetHazards, sheetExists } from "../services/sheetCatalog.js";
 import { syncSheetHazards } from "../../src/data/syncSheetHazards.js";
 import { finishSummary, whatsLeft } from "../../src/data/finishCheck.js";
 import { cleanLabel, planNewJob } from "../../src/data/jobVisits.js";
 import { checkIds, notFound } from "./ids.js";
 
-const { ObjectId } = mongoose.Types;
-const DUPLICATE_KEY = 11000;
-const SYNC_ATTEMPTS = 3;
+const ATTEMPTS = 5;
 
 const router = Router();
 router.use(requireAuth);
 checkIds(router, ["jobId", "hazardId", "photoId"]);
 
 const bad = (res, error) => res.status(400).json({ error });
-const sendJob = (res, job, status = 200, extra = {}) => res.status(status).json({ job: job.toJSON(), ...extra });
-const mine = (req) => ({ _id: req.params.jobId, userId: req.userId });
-const UPDATE = { returnDocument: "after", runValidators: true };
+const sendJob = (res, job, status = 200, extra = {}) => res.status(status).json({ job: toClient(job), ...extra });
 const busy = (res) => res.status(409).json({ error: "This job is being changed somewhere else. Try again." });
-
-// ---------- finished inspections are read-only ----------
-
-// Every change includes this in its filter, so it can't land on a finished job, even one finished while the
-// request was on its way. null also matches jobs saved before finishing existed (they have no finishedAt).
-const OPEN = { finishedAt: null };
 const locked = (res, error = "This inspection is finished, so it can't be changed.") => res.status(423).json({ error });
 
-// After a change matched nothing: the job's finishedAt, or null when the job isn't this officer's (or is gone)
-const jobState = (req) => Job.findOne(mine(req)).select("finishedAt").lean();
+// An answer a change gives instead of saving: refuse(res => ...) inside changeJob's edit
+const refusal = (send) => ({ refuse: send });
 
-// A change matched nothing: a finished job answers 423, anything else 404 as before
-async function refuse(req, res, what) {
-    const job = await jobState(req);
-    return job?.finishedAt ? locked(res) : notFound(res, what);
+// Reads the officer's job, lets `edit` change it, and saves it if nobody changed it meanwhile; otherwise starts
+// again on a fresh copy. edit(job) changes the job in place and returns extra fields for the answer, or
+// refusal(res => ...) to answer without saving. Resolves to true when the change was saved (and answered).
+//   missing:  what a missing job reads as in the 404 ("Hazard" on the hazard routes)
+//   finished: answers for a finished job instead of the 423
+async function changeJob(req, res, edit, { missing = "Job", status = 200, finished = () => locked(res) } = {}) {
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+        const job = await Jobs.find(req.userId, req.params.jobId);
+        if (!job) {
+            notFound(res, missing);
+            return false;
+        }
+        if (job.finishedAt) {
+            finished(job);
+            return false;
+        }
+        const result = edit(job);
+        if (result?.refuse) {
+            result.refuse(res);
+            return false;
+        }
+        if (await Jobs.save(job)) {
+            sendJob(res, job, status, result);
+            return true;
+        }
+    }
+    busy(res);
+    return false;
 }
+
+const hazardIn = (job, hazardId) => job.hazards.find((h) => h.id === hazardId);
 
 // ---------- jobs ----------
 
 router.get("/", async (req, res) => {
-    const jobs = await Job.find({ userId: req.userId })
-        .sort({ lastOpenedAt: -1 })
-        .select("label sheetIds sheetId lastOpenedAt finishedAt createdAt updatedAt");
-    res.json({ jobs: jobs.map((j) => j.toJSON()) });
+    res.json({ jobs: await Jobs.list(req.userId) });
 });
 
 router.post("/", async (req, res) => {
@@ -81,42 +98,27 @@ router.post("/", async (req, res) => {
     // Reopen the site's visit that isn't finished, or create the site (the next numbered visit when every one is
     // finished). The rule is in src/data/jobVisits.js. Two requests at once can race to insert; the unique index
     // refuses the second, and planning again finds the first.
-    for (let attempt = 1; attempt <= SYNC_ATTEMPTS; attempt++) {
-        const jobs = await Job.find({ userId: req.userId }).select("label finishedAt lastOpenedAt").lean();
-        const plan = planNewJob(label, jobs);
-
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+        const plan = planNewJob(label, await Jobs.list(req.userId));
         if (plan.reopen) {
-            const job = await Job.findOneAndUpdate(
-                { _id: plan.reopen._id, userId: req.userId, ...OPEN },
-                { $set: { lastOpenedAt: new Date() } },
-                UPDATE,
-            );
+            const job = await Jobs.reopen(req.userId, plan.reopen.id);
             if (job) return sendJob(res, job);
             continue; // finished or deleted meanwhile: plan again
         }
-
         if (plan.create.length > LIMITS.labelChars) return bad(res, `Keep the job site name under ${LIMITS.labelChars} characters.`);
-        try {
-            const result = await Job.findOneAndUpdate(
-                { userId: req.userId, label: plan.create },
-                { $set: { lastOpenedAt: new Date() } },
-                { ...UPDATE, upsert: true, setDefaultsOnInsert: true, collation: LABEL_COLLATION, includeResultMetadata: true },
-            );
-            return sendJob(res, result.value, result.lastErrorObject?.updatedExisting ? 200 : 201);
-        } catch (err) {
-            if (err.code !== DUPLICATE_KEY) throw err;
-        }
+        const job = await Jobs.create(req.userId, plan.create);
+        if (job) return sendJob(res, job, 201);
     }
     busy(res);
 });
 
 router.get("/:jobId", async (req, res) => {
-    const job = await Job.findOne(mine(req));
+    const job = await Jobs.find(req.userId, req.params.jobId);
     return job ? sendJob(res, job) : notFound(res, "Job");
 });
 
 router.post("/:jobId/open", async (req, res) => {
-    const job = await Job.findOneAndUpdate(mine(req), { $set: { lastOpenedAt: new Date() } }, UPDATE);
+    const job = await Jobs.open(req.userId, req.params.jobId);
     return job ? sendJob(res, job) : notFound(res, "Job");
 });
 
@@ -124,35 +126,25 @@ router.post("/:jobId/open", async (req, res) => {
 // The check and the write use the same copy of the job (rev), so a change that lands in between is checked again.
 // Finishing a job that is already finished answers it unchanged, so a retry after a lost answer does no harm.
 router.post("/:jobId/finish", async (req, res) => {
-    for (let attempt = 1; attempt <= SYNC_ATTEMPTS; attempt++) {
-        const job = await Job.findOne(mine(req)).lean();
-        if (!job) return notFound(res, "Job");
-        if (job.finishedAt) return sendJob(res, Job.hydrate(job));
-
-        const summary = finishSummary(job, getJobChecklist(jobSheetIds(job)));
+    await changeJob(req, res, (job) => {
+        const summary = finishSummary(job, getJobChecklist(job.sheetIds));
         if (!summary.canFinish) {
-            return res.status(409).json({ error: `This inspection can't be finished yet: ${whatsLeft(summary).join(" and ")}.` });
+            const error = `This inspection can't be finished yet: ${whatsLeft(summary).join(" and ")}.`;
+            return refusal((res) => res.status(409).json({ error }));
         }
-        const saved = await Job.findOneAndUpdate({ ...mine(req), ...OPEN, rev: job.rev }, { $set: { finishedAt: new Date() } }, UPDATE);
-        if (saved) return sendJob(res, saved);
-    }
-    busy(res);
+        job.finishedAt = now();
+    }, { finished: (job) => sendJob(res, job) });
 });
 
 router.delete("/:jobId", async (req, res) => {
-    const { deletedCount } = await Job.deleteOne({ ...mine(req), ...OPEN });
-    if (!deletedCount) {
-        const job = await jobState(req);
-        return job?.finishedAt ? locked(res, "This inspection is finished, so it can't be deleted.") : notFound(res, "Job");
-    }
-    // The job is gone first, so a failure here leaves only photos nobody can reach, never a job with missing photos
-    await Photo.deleteMany({ jobId: req.params.jobId });
-    res.status(204).end();
+    // The job and its photos go in one transaction
+    if (await Jobs.remove(req.userId, req.params.jobId)) return res.status(204).end();
+    const job = await Jobs.find(req.userId, req.params.jobId);
+    return job?.finishedAt ? locked(res, "This inspection is finished, so it can't be deleted.") : notFound(res, "Job");
 });
 
 // Sets the job's sheets: add one, remove one, or clear them all. The sheet list and the synced hazards are written
-// in one update to one document, so they can't disagree. If the job changed after it was read (rev moved), the
-// sync is redone on the fresh copy instead of overwriting that change.
+// together, so they can't disagree, and a change that landed after the read makes the sync start again on it.
 router.put("/:jobId/sheets", async (req, res) => {
     const asked = req.body?.sheetIds;
     if (!Array.isArray(asked)) return bad(res, "Send the job's sheets as a list.");
@@ -161,22 +153,13 @@ router.put("/:jobId/sheets", async (req, res) => {
     if (sheetIds.length > LIMITS.sheetsPerJob) return bad(res, `A job can have at most ${LIMITS.sheetsPerJob} protocol sheets.`);
     const sheets = sheetIds.map((sheetId) => ({ sheetId, hazards: getSheetHazards(sheetId) }));
 
-    for (let attempt = 1; attempt <= SYNC_ATTEMPTS; attempt++) {
-        const job = await Job.findOne(mine(req)).lean();
-        if (!job) return notFound(res, "Job");
-        if (job.finishedAt) return locked(res);
-
-        const hazards = syncSheetHazards(job.hazards, { sheets })
-            .map((h) => (h._id ? h : { _id: new ObjectId(), ...h }));
+    return changeJob(req, res, (job) => {
+        const hazards = syncSheetHazards(job.hazards, { sheets, now: now() }).map((h) => (h.id ? h : { id: newId(), ...h }));
         if (hazards.length > LIMITS.hazardsPerJob) {
-            return bad(res, `These sheets would take the job over ${LIMITS.hazardsPerJob} hazards.`);
+            return refusal((res) => bad(res, `These sheets would take the job over ${LIMITS.hazardsPerJob} hazards.`));
         }
-
-        const update = { $set: { sheetIds, hazards }, $unset: { sheetId: "" } };
-        const saved = await Job.findOneAndUpdate({ ...mine(req), ...OPEN, rev: job.rev }, update, UPDATE);
-        if (saved) return sendJob(res, saved);
-    }
-    busy(res);
+        Object.assign(job, { sheetIds, hazards });
+    });
 });
 
 router.put("/:jobId/checklist/:itemId", async (req, res) => {
@@ -184,21 +167,16 @@ router.put("/:jobId/checklist/:itemId", async (req, res) => {
     const status = req.body?.status;
     if (status !== "pending" && !CHECKLIST_STATUSES.includes(status)) return bad(res, "Unknown checklist status.");
 
-    const job = await Job.findOne(mine(req)).select("sheetIds sheetId finishedAt").lean();
-    if (!job) return notFound(res, "Job");
-    if (job.finishedAt) return locked(res);
-    if (!getJobChecklist(jobSheetIds(job)).some((item) => item.id === itemId)) return bad(res, "That item isn't on this job's checklist.");
-
-    const path = `checklist.${itemId}`;
-    const update = status === "pending" ? { $unset: { [path]: "" } } : { $set: { [path]: status } };
-    // Only if the sheets are still the ones the item was checked against
-    const sameSheets = job.sheetIds ? { sheetIds: job.sheetIds } : { sheetIds: { $exists: false }, sheetId: job.sheetId ?? null };
-    const saved = await Job.findOneAndUpdate({ ...mine(req), ...OPEN, ...sameSheets }, update, UPDATE);
-    if (saved) return sendJob(res, saved);
-    const now = await jobState(req);
-    if (!now) return notFound(res, "Job");
-    if (now.finishedAt) return locked(res);
-    return res.status(409).json({ error: "The protocol sheet changed. Reload and try again." });
+    // Checked against the sheets in the same copy that's written, so a sheet change in between is caught
+    return changeJob(req, res, (job) => {
+        if (!getJobChecklist(job.sheetIds).some((item) => item.id === itemId)) {
+            return refusal((res) => bad(res, "That item isn't on this job's checklist."));
+        }
+        const checklist = { ...job.checklist };
+        if (status === "pending") delete checklist[itemId];
+        else checklist[itemId] = status;
+        job.checklist = checklist;
+    });
 });
 
 router.put("/:jobId/visit-notes", async (req, res) => {
@@ -206,13 +184,12 @@ router.put("/:jobId/visit-notes", async (req, res) => {
     if (typeof visitNotes !== "string") return bad(res, "Visit notes must be text.");
     if (visitNotes.length > LIMITS.visitNotesChars) return bad(res, `Keep visit notes under ${LIMITS.visitNotesChars} characters.`);
 
-    const job = await Job.findOneAndUpdate({ ...mine(req), ...OPEN }, { $set: { visitNotes, visitNotesUpdatedAt: new Date() } }, UPDATE);
-    return job ? sendJob(res, job) : refuse(req, res, "Job");
+    return changeJob(req, res, (job) => {
+        Object.assign(job, { visitNotes, visitNotesUpdatedAt: now() });
+    });
 });
 
 // ---------- hazards ----------
-
-const hazardInJob = (req) => ({ ...mine(req), "hazards._id": req.params.hazardId });
 
 function checkComment(comment) {
     if (comment === undefined) return null;
@@ -220,6 +197,8 @@ function checkComment(comment) {
     if (comment.length > LIMITS.commentChars) return `Keep the comment under ${LIMITS.commentChars} characters.`;
     return null;
 }
+
+const noHazard = refusal((res) => notFound(res, "Hazard"));
 
 router.post("/:jobId/hazards", async (req, res) => {
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
@@ -229,18 +208,15 @@ router.post("/:jobId/hazards", async (req, res) => {
     const commentError = checkComment(comment);
     if (commentError) return bad(res, commentError);
 
-    const hazard = { _id: new ObjectId(), source: "officer", name, comment, notApplicable: false, photoIds: [], createdAt: new Date() };
-    // The hazards.<limit - 1> condition only matches while there is room, so the limit holds even with two requests at once
-    const job = await Job.findOneAndUpdate(
-        { ...mine(req), ...OPEN, [`hazards.${LIMITS.hazardsPerJob - 1}`]: { $exists: false } },
-        { $push: { hazards: hazard } },
-        UPDATE,
-    );
-    if (job) return sendJob(res, job, 201, { hazardId: String(hazard._id) });
-    const now = await jobState(req);
-    if (!now) return notFound(res, "Job");
-    if (now.finishedAt) return locked(res);
-    return bad(res, `A job can have at most ${LIMITS.hazardsPerJob} hazards.`);
+    // Counted in the copy that's written, so the limit holds even with two requests at once
+    return changeJob(req, res, (job) => {
+        if (job.hazards.length >= LIMITS.hazardsPerJob) {
+            return refusal((res) => bad(res, `A job can have at most ${LIMITS.hazardsPerJob} hazards.`));
+        }
+        const hazard = { id: newId(), source: "officer", name, comment, notApplicable: false, photoIds: [], createdAt: now() };
+        job.hazards = [...job.hazards, hazard];
+        return { hazardId: hazard.id };
+    }, { status: 201 });
 });
 
 router.patch("/:jobId/hazards/:hazardId", async (req, res) => {
@@ -248,33 +224,31 @@ router.patch("/:jobId/hazards/:hazardId", async (req, res) => {
     const commentError = checkComment(comment);
     if (commentError) return bad(res, commentError);
     if (notApplicable !== undefined && typeof notApplicable !== "boolean") return bad(res, "notApplicable must be true or false.");
+    const changes = {};
+    if (comment !== undefined) changes.comment = comment;
+    if (notApplicable !== undefined) changes.notApplicable = notApplicable;
+    if (!Object.keys(changes).length) return bad(res, "Nothing to change.");
 
-    const $set = {};
-    if (comment !== undefined) $set["hazards.$.comment"] = comment;
-    if (notApplicable !== undefined) $set["hazards.$.notApplicable"] = notApplicable;
-    if (!Object.keys($set).length) return bad(res, "Nothing to change.");
-
-    const job = await Job.findOneAndUpdate({ ...hazardInJob(req), ...OPEN }, { $set }, UPDATE);
-    return job ? sendJob(res, job) : refuse(req, res, "Hazard");
+    return changeJob(req, res, (job) => {
+        const hazard = hazardIn(job, req.params.hazardId);
+        if (!hazard) return noHazard;
+        Object.assign(hazard, changes);
+    }, { missing: "Hazard" });
 });
 
 router.delete("/:jobId/hazards/:hazardId", async (req, res) => {
     const { jobId, hazardId } = req.params;
-    // Only officer-added hazards can be deleted; sheet hazards are marked not applicable instead
-    const job = await Job.findOneAndUpdate(
-        { ...mine(req), ...OPEN, hazards: { $elemMatch: { _id: hazardId, source: "officer" } } },
-        { $pull: { hazards: { _id: hazardId } } },
-        UPDATE,
-    );
-    if (!job) {
-        if ((await jobState(req))?.finishedAt) return locked(res);
-        if (await Job.exists(hazardInJob(req))) {
-            return res.status(403).json({ error: "Hazards from the protocol sheet can't be deleted. Mark it not applicable instead." });
+    const deleted = await changeJob(req, res, (job) => {
+        const hazard = hazardIn(job, hazardId);
+        if (!hazard) return noHazard;
+        // Only officer-added hazards can be deleted; sheet hazards are marked not applicable instead
+        if (hazard.source !== "officer") {
+            return refusal((res) => res.status(403).json({ error: "Hazards from the protocol sheet can't be deleted. Mark it not applicable instead." }));
         }
-        return notFound(res, "Hazard");
-    }
-    await Photo.deleteMany({ jobId, hazardId });
-    sendJob(res, job);
+        job.hazards = job.hazards.filter((h) => h !== hazard);
+    }, { missing: "Hazard" });
+    // The hazard is gone first, so a failure here leaves only photos nobody can reach, never a broken image
+    if (deleted) await Photo.removeForHazard({ userId: req.userId, jobId, hazardId });
 });
 
 // ---------- photos ----------
@@ -302,48 +276,49 @@ const uploadPhotos = (req, res, next) =>
         next(err);
     });
 
-// Order matters: the photos are saved first, then their ids go on the hazard. If that second step fails the
-// photos are deleted again, so the hazard never points at a photo that doesn't exist.
+const room = (hazard) => LIMITS.photosPerHazard - hazard.photoIds.length;
+
+// Order matters: the photos are saved first, then their ids go on the hazard. If that second step doesn't happen
+// the photos are deleted again, so the hazard never points at a photo that doesn't exist.
 router.post("/:jobId/hazards/:hazardId/photos", uploadPhotos, async (req, res) => {
     const { jobId, hazardId } = req.params;
     const files = req.files ?? [];
     if (!files.length) return bad(res, "Add at least one photo.");
 
-    const current = await Job.findOne(hazardInJob(req), { "hazards.$": 1, finishedAt: 1 }).lean();
-    if (!current) return notFound(res, "Hazard");
+    const current = await Jobs.find(req.userId, jobId);
+    const hazard = current && hazardIn(current, hazardId);
+    if (!hazard) return notFound(res, "Hazard");
     // Checked before any photo is saved, so a finished inspection never gets a stray photo
     if (current.finishedAt) return locked(res);
-    const room = LIMITS.photosPerHazard - current.hazards[0].photoIds.length;
-    if (files.length > room) return bad(res, `A hazard can have at most ${LIMITS.photosPerHazard} photos (room for ${Math.max(room, 0)} more).`);
-
-    const photos = await Photo.insertMany(
-        files.map((f) => ({ userId: req.userId, jobId, hazardId, contentType: f.mimetype, data: f.buffer, size: f.size })),
-    );
-    const ids = photos.map((p) => p._id);
-    try {
-        // Still room, counted again in the same write
-        const job = await Job.findOneAndUpdate(
-            { ...mine(req), ...OPEN, hazards: { $elemMatch: { _id: hazardId, [`photoIds.${LIMITS.photosPerHazard - ids.length}`]: { $exists: false } } } },
-            { $push: { "hazards.$.photoIds": { $each: ids } } },
-            UPDATE,
-        );
-        if (job) return sendJob(res, job, 201);
-    } catch (err) {
-        await Photo.deleteMany({ _id: { $in: ids } });
-        throw err;
+    if (files.length > room(hazard)) {
+        return bad(res, `A hazard can have at most ${LIMITS.photosPerHazard} photos (room for ${Math.max(room(hazard), 0)} more).`);
     }
-    await Photo.deleteMany({ _id: { $in: ids } });
-    if ((await jobState(req))?.finishedAt) return locked(res);
-    res.status(409).json({ error: "The hazard was deleted or filled up while uploading. Try again." });
+
+    const ids = await Photo.insertMany({ userId: req.userId, jobId, hazardId }, files);
+    let placed = false;
+    try {
+        // Still room, counted again in the copy that's written
+        placed = await changeJob(req, res, (job) => {
+            const target = hazardIn(job, hazardId);
+            if (!target || ids.length > room(target)) {
+                return refusal((res) => res.status(409).json({ error: "The hazard was deleted or filled up while uploading. Try again." }));
+            }
+            target.photoIds = [...target.photoIds, ...ids];
+        }, { missing: "Hazard", status: 201 });
+    } finally {
+        if (!placed) await Photo.removeIds(ids);
+    }
 });
 
 router.delete("/:jobId/hazards/:hazardId/photos/:photoId", async (req, res) => {
     const { jobId, hazardId, photoId } = req.params;
     // The id comes off the hazard first, so a failure here leaves an unreachable photo, never a broken image
-    const job = await Job.findOneAndUpdate({ ...hazardInJob(req), ...OPEN }, { $pull: { "hazards.$.photoIds": photoId } }, UPDATE);
-    if (!job) return refuse(req, res, "Hazard");
-    await Photo.deleteOne({ _id: photoId, userId: req.userId, jobId, hazardId });
-    sendJob(res, job);
+    const saved = await changeJob(req, res, (job) => {
+        const hazard = hazardIn(job, hazardId);
+        if (!hazard) return noHazard;
+        hazard.photoIds = hazard.photoIds.filter((id) => id !== photoId);
+    }, { missing: "Hazard" });
+    if (saved) await Photo.removeOne({ photoId, userId: req.userId, jobId, hazardId });
 });
 
 export default router;

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Navigate, useNavigate } from "react-router-dom";
 import { useHazards } from "../../context/HazardContext";
 import { useJobs } from "../../context/JobContext";
+import { shrinkImage } from "../../data/store";
 import { CameraPlusIcon, CloseIcon } from "./HazardIcons";
 import { suggestHazard } from "./suggestHazard";
 import "./Hazard.css";
@@ -93,7 +94,9 @@ export default function HazardAdd() {
         setError("");
         resetSuggestion();
         try {
-            const answer = await suggestHazard({ text: prompt.trim(), photoFile, hazards });
+            // Phone photos are 3 to 5 MB; Vercel refuses requests over 4.5 MB, and a smaller JPEG is plenty for Gemini
+            const small = photoFile && ((await shrinkImage(photoFile).catch(() => null)) ?? photoFile);
+            const answer = await suggestHazard({ text: prompt.trim(), photoFile: small, hazards });
             const none = answer.suggestion.trim().toLowerCase() === NO_HAZARD;
             setNoHazard(none);
             setSuggestion(none ? "" : answer.suggestion);

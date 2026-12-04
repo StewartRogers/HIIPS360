@@ -5,7 +5,7 @@ import { isFinished } from "../data/finishCheck";
 
 const JobContext = createContext(null);
 
-// Job sites are saved in MongoDB through the API (server/routes/jobs.js), so each officer sees only their own,
+// Job sites are saved in the database through the API (server/routes/jobs.js), so each officer sees only their own,
 // on any device. `jobs` is the list (newest opened first, no hazards); `currentJob` is the full first one,
 // with its sheet, checklist, visit notes and hazards. HazardContext reads and changes the hazards through here.
 //

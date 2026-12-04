@@ -54,11 +54,6 @@ test("FIN-05 the app's hazards (photo URLs and drafts) and the server's (photo i
     assert.deepEqual(both.hazards, { total: 1, reviewed: 0, notApplicable: 1, unaddressed: 0 });
 });
 
-test("FIN-06 a Mongoose Map checklist reads like a plain object", () => {
-    const summary = finishSummary({ hazards: [], checklist: new Map([["a", "ready"]]) }, items("a", "b"));
-    assert.deepEqual(summary.checklist, { total: 2, done: 1, toReview: 1 });
-});
-
 test("FIN-07 a real sheet: Log Transport's checklist must be answered in full", () => {
     const checklist = getJobChecklist([LOG]);
     assert.equal(checklist.length, 13);

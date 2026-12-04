@@ -11,6 +11,7 @@ import { Router } from "express";
 import bcrypt from "bcryptjs";
 import { rateLimit } from "express-rate-limit";
 import User from "../models/User.js";
+import { isUniqueError } from "../db/client.js";
 import { validateAccount, validateLogin } from "../../src/auth/validation.js";
 import { captchaSiteKey, verifyCaptcha } from "../services/captcha.js";
 
@@ -79,7 +80,7 @@ router.post("/register", authLimiter, async (req, res) => {
         user = await User.create({ name, email: key, passwordHash });
     } catch (err) {
         // Two registrations for the same email at once: the unique index catches the second
-        if (err.code === 11000) return res.status(409).json(duplicate);
+        if (isUniqueError(err)) return res.status(409).json(duplicate);
         throw err;
     }
 

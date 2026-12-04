@@ -133,7 +133,7 @@ const servers = [];
 async function startApp() {
     const app = express();
     app.use(express.json());
-    // The real app keeps sessions in MongoDB; this stands in for express-session
+    // The real app keeps sessions in the database; this stands in for express-session
     app.use((req, res, next) => {
         req.session = { regenerate: (cb) => cb() };
         next();

@@ -19,8 +19,8 @@ export default defineConfig([
     },
   },
   {
-    // The API and its tests run in Node, not the browser
-    files: ['server/**/*.js', 'tests/**/*.js'],
+    // The API, its Vercel entry and its tests run in Node, not the browser
+    files: ['server/**/*.js', 'tests/**/*.js', 'api/**/*.js'],
     extends: [js.configs.recommended],
     languageOptions: {
       globals: globals.node,

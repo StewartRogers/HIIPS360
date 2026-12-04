@@ -1,6 +1,6 @@
 // Every size limit the inspection database enforces, in one place.
-// To change one: edit the number here, then run `npm run db:setup` so MongoDB's own validators match,
-// and restart the API. Nothing else needs to change (models, routes and validators all read from here).
+// To change one: edit the number here and restart the API. Nothing else needs to change (models/Job.js checkJob
+// and the routes read from here; the database's CHECK constraints don't repeat the numbers).
 
 export const LIMITS = Object.freeze({
     hazardsPerJob: 200, // also the most hazards the AI route accepts (server/routes/ai.js MAX_HAZARDS)
