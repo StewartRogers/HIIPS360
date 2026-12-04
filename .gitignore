@@ -27,3 +27,12 @@ node_modules
 .env
 .env.*
 !.env.example
+
+# Local SQLite database (used when TURSO_DATABASE_URL is unset)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Vercel CLI link
+.vercel

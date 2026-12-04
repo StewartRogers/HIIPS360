@@ -1,38 +1,33 @@
-// TEST-DB: the jobs, hazards, photos and recent-sheets API against a real MongoDB (server/routes/jobs.js, photos.js, me.js).
-// Run with `npm run test:db`. Needs MONGODB_TEST_URI (a plain local server is enough, no replica set);
-// skips without it. Creates its own hiips360_test_<random> database and drops it afterwards.
+// TEST-DB: the jobs, hazards, photos and recent-sheets API against a real database (server/routes/jobs.js, photos.js, me.js).
+// Run with `npm run test:db`. Uses a SQLite file in a temporary folder (the same libSQL engine Turso runs),
+// so no server or account is needed. The folder is deleted afterwards.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createClient } from "@libsql/client";
 import { getJobChecklist } from "../../server/services/sheetCatalog.js";
-
-const BASE_URI = process.env.MONGODB_TEST_URI;
-const skip = BASE_URI ? false : "set MONGODB_TEST_URI to run (see .env.example)";
 
 const LOG = "cu-732044"; // Log Transport: 40 hazards, 13 checklist items
 const LTC = "cu-766011"; // Long-term Care: 14 hazards
 
-let mongoose, Job, Photo, LIMITS, base, server;
-
-function testUri() {
-    const url = new URL(BASE_URI);
-    url.pathname = `/hiips360_test_${randomBytes(4).toString("hex")}`;
-    return url.toString();
-}
+let db, closeDb, newId, Jobs, JOB_SQL, PHOTO_SQL, LIMITS, base, server, folder, dbUrl;
 
 before(async () => {
-    if (skip) return;
-    process.env.MONGODB_URI = testUri();
     process.env.SESSION_SECRET ||= "test-secret";
     // These tests register officers directly; the bot check has its own tests (tests/captcha.test.js)
     delete process.env.TURNSTILE_SITE_KEY;
     delete process.env.TURNSTILE_SECRET_KEY;
-    mongoose = (await import("mongoose")).default;
-    await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000 });
-    const { applySchema } = await import("../../server/db/setup.js");
-    await applySchema();
-    ({ default: Job } = await import("../../server/models/Job.js"));
-    ({ default: Photo } = await import("../../server/models/Photo.js"));
+    folder = mkdtempSync(path.join(tmpdir(), "hiips360-test-"));
+    let openDb;
+    ({ db, openDb, closeDb } = await import("../../server/db/client.js"));
+    dbUrl = `file:${path.join(folder, "test.db")}`;
+    await openDb({ url: dbUrl });
+    ({ newId } = await import("../../server/db/values.js"));
+    ({ Jobs, SQL: JOB_SQL } = await import("../../server/models/Job.js"));
+    ({ SQL: PHOTO_SQL } = await import("../../server/models/Photo.js"));
     ({ LIMITS } = await import("../../server/db/limits.js"));
     const { createApp } = await import("../../server/app.js");
     server = createApp().listen(0, "127.0.0.1");
@@ -41,11 +36,13 @@ before(async () => {
 });
 
 after(async () => {
-    if (skip) return;
     server?.close();
-    await mongoose.connection.dropDatabase();
-    await mongoose.disconnect();
+    closeDb?.();
+    if (folder) rmSync(folder, { recursive: true, force: true });
 });
+
+// How many photo rows match, e.g. photoCount("hazard_id", id)
+const photoCount = async (column, value) => (await db.get(`SELECT count(*) AS n FROM photos WHERE ${column} = ?`, [value])).n;
 
 // A signed-in officer: a fetch that keeps its session cookie
 async function officer(name = "Officer") {
@@ -83,7 +80,7 @@ async function newJob(call, label = `Site ${randomBytes(3).toString("hex")}`) {
 
 // ---------- jobs ----------
 
-test("DB-01 a new job has every field the app reads, and no userId leaves the API", { skip }, async () => {
+test("DB-01 a new job has every field the app reads, and no userId leaves the API", async () => {
     const call = await officer();
     const job = await newJob(call, "  Oak   St. yard ");
     assert.equal(job.label, "Oak St. yard");
@@ -97,7 +94,7 @@ test("DB-01 a new job has every field the app reads, and no userId leaves the AP
     assert.equal(job.finishedAt, null, "a new inspection is open");
 });
 
-test("DB-02 the same label in another case reopens the job instead of making a second one", { skip }, async () => {
+test("DB-02 the same label in another case reopens the job instead of making a second one", async () => {
     const call = await officer();
     const first = await newJob(call, "Mill Road");
     const again = await call("POST", "/jobs", { label: "mill ROAD" });
@@ -106,7 +103,7 @@ test("DB-02 the same label in another case reopens the job instead of making a s
     assert.equal((await call("GET", "/jobs")).data.jobs.length, 1);
 });
 
-test("DB-03 two requests for the same new label at once still make one job", { skip }, async () => {
+test("DB-03 two requests for the same new label at once still make one job", async () => {
     const call = await officer();
     const results = await Promise.all(Array.from({ length: 5 }, () => call("POST", "/jobs", { label: "Race Site" })));
     assert.ok(results.every((r) => r.status === 200 || r.status === 201), results.map((r) => r.status).join());
@@ -114,7 +111,7 @@ test("DB-03 two requests for the same new label at once still make one job", { s
     assert.equal((await call("GET", "/jobs")).data.jobs.length, 1);
 });
 
-test("DB-04 two officers can each have a job with the same label", { skip }, async () => {
+test("DB-04 two officers can each have a job with the same label", async () => {
     const a = await officer("A");
     const b = await officer("B");
     const ja = await newJob(a, "Shared Name");
@@ -122,7 +119,7 @@ test("DB-04 two officers can each have a job with the same label", { skip }, asy
     assert.notEqual(ja.id, jb.id);
 });
 
-test("DB-05 the job list is newest-opened first, and opening moves a job to the top", { skip }, async () => {
+test("DB-05 the job list is newest-opened first, and opening moves a job to the top", async () => {
     const call = await officer();
     const one = await newJob(call, "One");
     await newJob(call, "Two");
@@ -135,7 +132,7 @@ test("DB-05 the job list is newest-opened first, and opening moves a job to the 
     assert.equal(list[0].hazards, undefined, "the list leaves the hazards out");
 });
 
-test("DB-06 empty or too-long labels are refused", { skip }, async () => {
+test("DB-06 empty or too-long labels are refused", async () => {
     const call = await officer();
     assert.equal((await call("POST", "/jobs", { label: "   " })).status, 400);
     assert.equal((await call("POST", "/jobs", { label: "x".repeat(LIMITS.labelChars + 1) })).status, 400);
@@ -144,7 +141,7 @@ test("DB-06 empty or too-long labels are refused", { skip }, async () => {
 
 // ---------- ownership ----------
 
-test("DB-07 another officer gets 404 for every route on my job, hazard and photo, and changes nothing", { skip }, async () => {
+test("DB-07 another officer gets 404 for every route on my job, hazard and photo, and changes nothing", async () => {
     const me = await officer("Me");
     const other = await officer("Other");
     const job = await newJob(me, "Mine");
@@ -173,7 +170,7 @@ test("DB-07 another officer gets 404 for every route on my job, hazard and photo
     assert.deepEqual((await other("GET", "/jobs")).data.jobs, []);
 });
 
-test("DB-08 signed out gets 401, and ids that aren't ObjectIds get 404", { skip }, async () => {
+test("DB-08 signed out gets 401, and ids that aren't 24 hex characters get 404", async () => {
     const res = await fetch(`${base}/jobs`);
     assert.equal(res.status, 401);
     const call = await officer();
@@ -183,7 +180,7 @@ test("DB-08 signed out gets 401, and ids that aren't ObjectIds get 404", { skip 
 
 // ---------- sheet sync ----------
 
-test("DB-09 picking Log Transport loads its 40 hazards in sheet order", { skip }, async () => {
+test("DB-09 picking Log Transport loads its 40 hazards in sheet order", async () => {
     const call = await officer();
     const job = await newJob(call);
     const res = await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [LOG] });
@@ -197,7 +194,7 @@ test("DB-09 picking Log Transport loads its 40 hazards in sheet order", { skip }
     assert.equal(hazards[0].stage, undefined, "the stage is read from the sheet, not stored");
 });
 
-test("DB-10 picking the same sheet again adds nothing and keeps the hazard ids", { skip }, async () => {
+test("DB-10 picking the same sheet again adds nothing and keeps the hazard ids", async () => {
     const call = await officer();
     const job = await newJob(call);
     const first = (await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [LOG] })).data.job;
@@ -205,7 +202,7 @@ test("DB-10 picking the same sheet again adds nothing and keeps the hazard ids",
     assert.deepEqual(second.hazards.map((h) => h.id), first.hazards.map((h) => h.id));
 });
 
-test("DB-11 changing sheet keeps worked-on hazards and the officer's own, drops untouched ones", { skip }, async () => {
+test("DB-11 changing sheet keeps worked-on hazards and the officer's own, drops untouched ones", async () => {
     const call = await officer();
     const job = await newJob(call);
     const loaded = (await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [LOG] })).data.job.hazards;
@@ -227,14 +224,14 @@ test("DB-11 changing sheet keeps worked-on hazards and the officer's own, drops 
     assert.equal(cleared.hazards.length, 4);
 });
 
-test("DB-12 an unknown sheet is refused", { skip }, async () => {
+test("DB-12 an unknown sheet is refused", async () => {
     const call = await officer();
     const job = await newJob(call);
     assert.equal((await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: ["cu-000000"] })).status, 400);
     assert.equal((await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [5] })).status, 400);
 });
 
-test("DB-13 sheet changes racing a comment edit never lose the comment or duplicate hazards", { skip }, async () => {
+test("DB-13 sheet changes racing a comment edit never lose the comment or duplicate hazards", async () => {
     const call = await officer();
     const job = await newJob(call);
     const loaded = (await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [LOG] })).data.job.hazards;
@@ -253,38 +250,35 @@ test("DB-13 sheet changes racing a comment edit never lose the comment or duplic
     }
 });
 
-test("DB-13b a change made between the sheet sync's read and its write is not overwritten", { skip }, async () => {
+test("DB-13b a change made between the sheet sync's read and its write is not overwritten", async () => {
     const call = await officer();
     const job = await newJob(call);
     const target = (await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [LOG] })).data.job.hazards[0];
 
     // The first time the route reads the job, a comment lands right after the read, before the write
-    const realFindOne = Job.findOne;
+    const realFind = Jobs.find;
     let sneaked = false;
-    Job.findOne = function patchedFindOne(...args) {
-        const query = realFindOne.apply(this, args);
-        const exec = query.exec.bind(query);
-        query.exec = async (...a) => {
-            const result = await exec(...a);
-            if (!sneaked) {
-                sneaked = true;
-                await Job.updateOne({ _id: job.id, "hazards._id": target.id }, { $set: { "hazards.$.comment": "Sneaked in" } });
-            }
-            return result;
-        };
-        return query;
+    Jobs.find = async function patchedFind(...args) {
+        const result = await realFind.apply(this, args);
+        if (!sneaked) {
+            sneaked = true;
+            const fresh = await realFind.apply(this, args);
+            fresh.hazards.find((h) => h.id === target.id).comment = "Sneaked in";
+            assert.ok(await Jobs.save(fresh));
+        }
+        return result;
     };
     try {
         assert.equal((await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [LTC] })).status, 200);
     } finally {
-        Job.findOne = realFindOne;
+        Jobs.find = realFind;
     }
     assert.ok(sneaked);
     const kept = (await call("GET", `/jobs/${job.id}`)).data.job.hazards.find((h) => h.id === target.id);
     assert.equal(kept?.comment, "Sneaked in", "the sync redid its work on the fresh copy, so the commented hazard stays");
 });
 
-test("DB-12b two sheets load together with no hazard twice, and removing one keeps the other's", { skip }, async () => {
+test("DB-12b two sheets load together with no hazard twice, and removing one keeps the other's", async () => {
     const call = await officer();
     const job = await newJob(call);
     const both = (await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [LOG, LTC, LOG] })).data.job;
@@ -300,7 +294,7 @@ test("DB-12b two sheets load together with no hazard twice, and removing one kee
     assert.ok(ltcOnly.hazards.every((h) => h.sheetId === LTC));
 });
 
-test("DB-12c the sheet list is checked: a list, known sheets, at most LIMITS.sheetsPerJob", { skip }, async () => {
+test("DB-12c the sheet list is checked: a list, known sheets, at most LIMITS.sheetsPerJob", async () => {
     const call = await officer();
     const job = await newJob(call);
     assert.equal((await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: LOG })).status, 400);
@@ -309,23 +303,9 @@ test("DB-12c the sheet list is checked: a list, known sheets, at most LIMITS.she
     assert.equal(tooMany, LIMITS.sheetsPerJob >= 4 ? 200 : 400);
 });
 
-test("DB-12d a job saved with the old single sheetId reads as sheetIds and still takes checklist answers", { skip }, async () => {
-    const call = await officer();
-    const job = await newJob(call);
-    await Job.updateOne({ _id: job.id }, { $set: { sheetId: LOG }, $unset: { sheetIds: "" } });
-    const old = (await call("GET", `/jobs/${job.id}`)).data.job;
-    assert.deepEqual(old.sheetIds, [LOG]);
-    assert.equal(old.sheetId, undefined);
-    assert.equal((await call("PUT", `/jobs/${job.id}/checklist/cu-732044-062-1`, { status: "ready" })).status, 200);
-    const changed = (await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [LOG, LTC] })).data.job;
-    assert.deepEqual(changed.sheetIds, [LOG, LTC]);
-    const raw = await Job.findById(job.id).lean();
-    assert.equal(raw.sheetId, undefined, "the old field is removed on the first change");
-});
-
 // ---------- checklist and visit notes ----------
 
-test("DB-14 checklist: ready and not-applicable are saved, pending removes the entry", { skip }, async () => {
+test("DB-14 checklist: ready and not-applicable are saved, pending removes the entry", async () => {
     const call = await officer();
     const job = await newJob(call);
     await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [LOG] });
@@ -338,7 +318,7 @@ test("DB-14 checklist: ready and not-applicable are saved, pending removes the e
     assert.deepEqual(res.data.job.checklist, {});
 });
 
-test("DB-15 checklist refuses unknown statuses and items that aren't on the job's sheet", { skip }, async () => {
+test("DB-15 checklist refuses unknown statuses and items that aren't on the job's sheet", async () => {
     const call = await officer();
     const job = await newJob(call);
     assert.equal((await call("PUT", `/jobs/${job.id}/checklist/cu-732044-062-1`, { status: "ready" })).status, 400, "no sheet yet");
@@ -351,7 +331,7 @@ test("DB-15 checklist refuses unknown statuses and items that aren't on the job'
     assert.equal((await call("PUT", `/jobs/${job.id}/checklist/$where`, { status: "ready" })).status, 400);
 });
 
-test("DB-16 visit notes are saved with the time, and the length limit holds", { skip }, async () => {
+test("DB-16 visit notes are saved with the time, and the length limit holds", async () => {
     const call = await officer();
     const job = await newJob(call);
     const res = await call("PUT", `/jobs/${job.id}/visit-notes`, { visitNotes: "Gate code 4411" });
@@ -363,7 +343,7 @@ test("DB-16 visit notes are saved with the time, and the length limit holds", { 
 
 // ---------- hazards ----------
 
-test("DB-17 log, edit, mark not applicable and delete a hazard", { skip }, async () => {
+test("DB-17 log, edit, mark not applicable and delete a hazard", async () => {
     const call = await officer();
     const job = await newJob(call);
     const created = await call("POST", `/jobs/${job.id}/hazards`, { name: " Unsecured load binder ", comment: "Truck 12" });
@@ -381,7 +361,7 @@ test("DB-17 log, edit, mark not applicable and delete a hazard", { skip }, async
     assert.equal((await call("DELETE", `/jobs/${job.id}/hazards/${h.id}`)).status, 404);
 });
 
-test("DB-18 hazard input rules: name required and capped, comment capped, notApplicable boolean", { skip }, async () => {
+test("DB-18 hazard input rules: name required and capped, comment capped, notApplicable boolean", async () => {
     const call = await officer();
     const job = await newJob(call);
     assert.equal((await call("POST", `/jobs/${job.id}/hazards`, { name: "" })).status, 400);
@@ -392,14 +372,14 @@ test("DB-18 hazard input rules: name required and capped, comment capped, notApp
     assert.equal((await call("PATCH", `/jobs/${job.id}/hazards/${id}`, {})).status, 400);
 });
 
-test(`DB-19 a job holds at most the hazard limit, even when the requests race`, { skip }, async () => {
+test(`DB-19 a job holds at most the hazard limit, even when the requests race`, async () => {
     const call = await officer();
     const job = await newJob(call);
     // Fill to one under the limit directly, then race several requests for the last slot
     const filler = Array.from({ length: LIMITS.hazardsPerJob - 1 }, (_, i) => ({
-        _id: new mongoose.Types.ObjectId(), source: "officer", name: `H${i}`, comment: "", notApplicable: false, photoIds: [], createdAt: new Date(),
+        id: newId(), source: "officer", name: `H${i}`, comment: "", notApplicable: false, photoIds: [], createdAt: new Date(),
     }));
-    await Job.updateOne({ _id: job.id }, { $set: { hazards: filler } });
+    await db.run("UPDATE jobs SET hazards = ? WHERE id = ?", [JSON.stringify(filler), job.id]);
     const results = await Promise.all(Array.from({ length: 4 }, (_, i) => call("POST", `/jobs/${job.id}/hazards`, { name: `Last ${i}` })));
     assert.equal(results.filter((r) => r.status === 201).length, 1);
     assert.ok(results.filter((r) => r.status !== 201).every((r) => r.status === 400));
@@ -408,7 +388,7 @@ test(`DB-19 a job holds at most the hazard limit, even when the requests race`, 
 
 // ---------- photos ----------
 
-test("DB-20 photos: upload, read back the same bytes, delete one", { skip }, async () => {
+test("DB-20 photos: upload, read back the same bytes, delete one", async () => {
     const call = await officer();
     const job = await newJob(call);
     const id = (await call("POST", `/jobs/${job.id}/hazards`, { name: "Ladder" })).data.hazardId;
@@ -425,10 +405,10 @@ test("DB-20 photos: upload, read back the same bytes, delete one", { skip }, asy
     const del = await call("DELETE", `/jobs/${job.id}/hazards/${id}/photos/${p1}`);
     assert.deepEqual(del.data.job.hazards[0].photoIds, [p2]);
     assert.equal((await call("GET", `/photos/${p1}`)).status, 404);
-    assert.equal(await Photo.countDocuments({ hazardId: id }), 1);
+    assert.equal(await photoCount("hazard_id", id), 1);
 });
 
-test("DB-20b the browser must ask the server for every photo view, so its cache can't bypass ownership", { skip }, async () => {
+test("DB-20b the browser must ask the server for every photo view, so its cache can't bypass ownership", async () => {
     const owner = await officer("Owner");
     const other = await officer("Other");
     const job = await newJob(owner);
@@ -454,7 +434,7 @@ test("DB-20b the browser must ask the server for every photo view, so its cache 
     assert.equal((await owner("GET", `/photos/${photoId}`, undefined, { "if-none-match": etag })).status, 404);
 });
 
-test("DB-21 photo rules: type, size, count and at least one", { skip }, async () => {
+test("DB-21 photo rules: type, size, count and at least one", async () => {
     const call = await officer();
     const job = await newJob(call);
     const id = (await call("POST", `/jobs/${job.id}/hazards`, { name: "Ladder" })).data.hazardId;
@@ -467,10 +447,10 @@ test("DB-21 photo rules: type, size, count and at least one", { skip }, async ()
     assert.equal((await call("POST", url, photoForm(LIMITS.photosPerHazard - 1))).status, 201);
     assert.equal((await call("POST", url, photoForm(2))).status, 400, "over the limit in total");
     assert.equal((await call("POST", url, photoForm(1))).status, 201);
-    assert.equal(await Photo.countDocuments({ hazardId: id }), LIMITS.photosPerHazard, "no photo saved without a place on the hazard");
+    assert.equal(await photoCount("hazard_id", id), LIMITS.photosPerHazard, "no photo saved without a place on the hazard");
 });
 
-test("DB-22 photo uploads racing for the last slots never go over the limit or leave stray photos", { skip }, async () => {
+test("DB-22 photo uploads racing for the last slots never go over the limit or leave stray photos", async () => {
     const call = await officer();
     const job = await newJob(call);
     const id = (await call("POST", `/jobs/${job.id}/hazards`, { name: "Ladder" })).data.hazardId;
@@ -479,10 +459,10 @@ test("DB-22 photo uploads racing for the last slots never go over the limit or l
     await Promise.all(Array.from({ length: 4 }, () => call("POST", url, photoForm(2))));
     const hazard = (await call("GET", `/jobs/${job.id}`)).data.job.hazards[0];
     assert.equal(hazard.photoIds.length, LIMITS.photosPerHazard);
-    assert.equal(await Photo.countDocuments({ hazardId: id }), LIMITS.photosPerHazard);
+    assert.equal(await photoCount("hazard_id", id), LIMITS.photosPerHazard);
 });
 
-test("DB-23 deleting a hazard or a job deletes its photos", { skip }, async () => {
+test("DB-23 deleting a hazard or a job deletes its photos", async () => {
     const call = await officer();
     const job = await newJob(call);
     const a = (await call("POST", `/jobs/${job.id}/hazards`, { name: "A" })).data.hazardId;
@@ -491,13 +471,13 @@ test("DB-23 deleting a hazard or a job deletes its photos", { skip }, async () =
     await call("POST", `/jobs/${job.id}/hazards/${b}/photos`, photoForm(3));
 
     await call("DELETE", `/jobs/${job.id}/hazards/${a}`);
-    assert.equal(await Photo.countDocuments({ jobId: job.id }), 3);
+    assert.equal(await photoCount("job_id", job.id), 3);
     assert.equal((await call("DELETE", `/jobs/${job.id}`)).status, 204);
-    assert.equal(await Photo.countDocuments({ jobId: job.id }), 0);
+    assert.equal(await photoCount("job_id", job.id), 0);
     assert.equal((await call("GET", `/jobs/${job.id}`)).status, 404);
 });
 
-test("DB-23b sheet hazards can't be deleted, officer hazards can", { skip }, async () => {
+test("DB-23b sheet hazards can't be deleted, officer hazards can", async () => {
     const call = await officer();
     const job = await newJob(call);
     const loaded = (await call("PUT", `/jobs/${job.id}/sheets`, { sheetIds: [LOG] })).data.job.hazards;
@@ -519,7 +499,7 @@ test("DB-23b sheet hazards can't be deleted, officer hazards can", { skip }, asy
 
 // ---------- recent sheets ----------
 
-test("DB-24 recent sheets: newest first, no repeats, at most the limit, unknown sheets refused", { skip }, async () => {
+test("DB-24 recent sheets: newest first, no repeats, at most the limit, unknown sheets refused", async () => {
     const call = await officer();
     assert.deepEqual((await call("GET", "/me/recent-sheets")).data.recentSheetIds, []);
     for (const id of [LOG, LTC, "cu-761030", LOG, "cu-763025"]) await call("POST", "/me/recent-sheets", { sheetId: id });
@@ -531,76 +511,91 @@ test("DB-24 recent sheets: newest first, no repeats, at most the limit, unknown 
 
 // ---------- the database's own rules ----------
 
-test("DB-25 MongoDB's validator refuses bad documents even when the app's checks are skipped", { skip }, async () => {
-    const userId = new mongoose.Types.ObjectId();
-    const good = {
-        userId, label: "Direct", sheetId: null, checklist: {}, visitNotes: "", visitNotesUpdatedAt: null, hazards: [],
-        lastOpenedAt: new Date(), rev: 0, createdAt: new Date(), updatedAt: new Date(),
+test("DB-25 the database refuses malformed rows even when the app's checks are skipped", async () => {
+    const userId = newId();
+    const at = new Date().toISOString();
+    const insertJob = (fields = {}) => {
+        const row = {
+            id: newId(), user_id: userId, label: "Direct", label_key: "direct", sheet_ids: "[]", checklist: "{}",
+            visit_notes: "", hazards: "[]", last_opened_at: at, finished_at: null, rev: 0, created_at: at, updated_at: at, ...fields,
+        };
+        const cols = Object.keys(row);
+        return db.run(`INSERT INTO jobs (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, Object.values(row));
     };
-    const jobs = Job.collection;
-    await jobs.insertOne({ ...good });
-    // finishedAt is optional (jobs saved before FEAT-7 don't have it), and a date or null when it's there
-    await jobs.insertOne({ ...good, label: "Finished", finishedAt: new Date() });
-    await jobs.insertOne({ ...good, label: "Open", finishedAt: null });
-    const hazard = { _id: new mongoose.Types.ObjectId(), source: "officer", name: "x", comment: "", notApplicable: false, photoIds: [], createdAt: new Date() };
+    await insertJob();
+    await insertJob({ label: "Finished", label_key: "finished", finished_at: at });
     const bad = [
-        { ...good, label: "" },
-        { ...good, label: "Extra", extra: 1 },
-        { ...good, label: "C", checklist: { a: "done" } },
-        { ...good, label: "D", hazards: [{ ...hazard, source: "sheet" }] },
-        { ...good, label: "E", hazards: [{ ...hazard, sheetId: LOG, sheetKey: "k" }] },
-        { ...good, label: "F", hazards: [{ ...hazard, photoIds: Array.from({ length: LIMITS.photosPerHazard + 1 }, () => new mongoose.Types.ObjectId()) }] },
-        { ...good, label: "G", visitNotes: "x".repeat(LIMITS.visitNotesChars + 1) },
-        { ...good, label: "H", finishedAt: "yes" },
+        { label: "", label_key: "" },
+        { label: "A", label_key: "a", hazards: "not json" },
+        { label: "B", label_key: "b", hazards: "{}" },
+        { label: "C", label_key: "c", sheet_ids: "\"cu-732044\"" },
+        { label: "D", label_key: "d", checklist: "[]" },
+        { label: "E", label_key: "e", rev: -1 },
+        { label: "F", label_key: "f", rev: "one" },
     ];
-    for (const doc of bad) await assert.rejects(jobs.insertOne(doc), { code: 121 }, JSON.stringify(doc).slice(0, 80));
-    await assert.rejects(jobs.insertOne({ ...good }), { code: 11000 }, "same label for the same officer");
-    await assert.rejects(jobs.insertOne({ ...good, label: "DIRECT" }), { code: 11000 }, "case doesn't matter");
-    await assert.rejects(
-        Photo.collection.insertOne({ userId, jobId: userId, hazardId: userId, contentType: "image/gif", data: Buffer.from("x"), size: 1, createdAt: new Date() }),
-        { code: 121 },
-    );
+    for (const fields of bad) await assert.rejects(insertJob(fields), /CHECK constraint|cannot store/, JSON.stringify(fields));
+    await assert.rejects(insertJob(), /UNIQUE/, "same label for the same officer");
+    await assert.rejects(insertJob({ label: "DIRECT" }), /UNIQUE/, "case doesn't matter (label_key)");
+    await insertJob({ user_id: newId() }); // another officer may use it
+
+    const photo = (fields = {}) => {
+        const row = { id: newId(), user_id: userId, job_id: userId, hazard_id: userId, content_type: "image/jpeg", data: Buffer.from("xy"), size: 2, created_at: at, ...fields };
+        const cols = Object.keys(row);
+        return db.run(`INSERT INTO photos (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, Object.values(row));
+    };
+    await photo();
+    await assert.rejects(photo({ content_type: "image/gif" }), /CHECK constraint/);
+    await assert.rejects(photo({ size: 3 }), /CHECK constraint/, "size must match the bytes");
 });
 
 // ---------- indexes and size ----------
 
-test("DB-26 every route's query uses an index (IXSCAN), none scans the collection", { skip }, async () => {
-    const userId = new mongoose.Types.ObjectId();
-    const jobId = new mongoose.Types.ObjectId();
-    const plans = {
-        "list jobs": Job.find({ userId }).sort({ lastOpenedAt: -1 }),
-        "my labels (new job, numbered visits)": Job.find({ userId }).select("label finishedAt lastOpenedAt"),
-        "label lookup": Job.findOne({ userId, label: "x" }).collation({ locale: "en", strength: 2 }),
-        "one job": Job.findOne({ _id: jobId, userId }),
-        "one hazard": Job.findOne({ _id: jobId, userId, "hazards._id": jobId }),
-        "job photos": Photo.find({ jobId }),
-        "hazard photos": Photo.find({ jobId, hazardId: jobId }),
-        "one photo": Photo.findOne({ _id: jobId, userId }),
+test("DB-26 every route's query uses an index, none scans a whole table", async () => {
+    const queries = {
+        ...Object.fromEntries(Object.entries(JOB_SQL).map(([name, sql]) => [`jobs.${name}`, sql])),
+        ...Object.fromEntries(Object.entries(PHOTO_SQL).map(([name, sql]) => [`photos.${name}`, typeof sql === "function" ? sql(3) : sql])),
+        "users by email": "SELECT id FROM users WHERE email = ?",
+        "users by id": "SELECT id FROM users WHERE id = ?",
+        "session": "SELECT data FROM sessions WHERE sid = ? AND expires > ?",
+        "expired sessions": "DELETE FROM sessions WHERE expires <= ?",
     };
-    for (const [name, query] of Object.entries(plans)) {
-        const text = JSON.stringify((await query.explain("queryPlanner")).queryPlanner.winningPlan);
-        assert.ok(/IXSCAN|IDHACK|EXPRESS/.test(text) && !text.includes("COLLSCAN"), `${name}: ${text.slice(0, 200)}`);
+    // On a connection of its own: the libSQL driver keeps EXPLAIN statements active until they're garbage
+    // collected, and an active statement on the app's connection would block its next commit (SQLITE_BUSY)
+    const explain = createClient({ url: dbUrl, concurrency: 1 });
+    try {
+        for (const [name, sql] of Object.entries(queries)) {
+            if (/^\s*INSERT/i.test(sql)) continue;
+            const args = Array(sql.split("?").length - 1).fill("x");
+            const plan = (await explain.execute({ sql: `EXPLAIN QUERY PLAN ${sql}`, args })).rows.map((r) => r.detail);
+            const scans = plan.filter((d) => /^SCAN /.test(d) && !/USING (COVERING )?INDEX/.test(d));
+            assert.deepEqual(scans, [], `${name}: ${plan.join(" | ")}`);
+            assert.ok(plan.length, `${name} has a plan`);
+        }
+    } finally {
+        explain.close();
     }
 });
 
-test("DB-27 a worst-case job (every limit full) stays far under MongoDB's 16 MB document limit", { skip }, async () => {
+test("DB-27 a worst-case job (every limit full) stays a small row", async () => {
     const call = await officer();
     const job = await newJob(call);
-    const ids = () => Array.from({ length: LIMITS.photosPerHazard }, () => new mongoose.Types.ObjectId());
+    const ids = () => Array.from({ length: LIMITS.photosPerHazard }, newId);
     const hazards = Array.from({ length: LIMITS.hazardsPerJob }, (_, i) => ({
-        _id: new mongoose.Types.ObjectId(), source: "sheet", sheetId: LOG, sheetKey: `k${i}`, name: "n".repeat(LIMITS.hazardNameChars),
+        id: newId(), source: "sheet", sheetId: LOG, sheetKey: `k${i}`, name: "n".repeat(LIMITS.hazardNameChars),
         comment: "c".repeat(LIMITS.commentChars), notApplicable: false, photoIds: ids(), createdAt: new Date(),
     }));
-    await Job.updateOne({ _id: job.id }, { $set: { hazards, visitNotes: "v".repeat(LIMITS.visitNotesChars) } });
-    const [{ bytes }] = await Job.aggregate([{ $match: { _id: new mongoose.Types.ObjectId(job.id) } }, { $project: { bytes: { $bsonSize: "$$ROOT" } } }]);
+    await db.run("UPDATE jobs SET hazards = ?, visit_notes = ? WHERE id = ?", [JSON.stringify(hazards), "v".repeat(LIMITS.visitNotesChars), job.id]);
+    const { bytes } = await db.get("SELECT length(hazards) + length(visit_notes) AS bytes FROM jobs WHERE id = ?", [job.id]);
     assert.ok(bytes < 2 * 1024 * 1024, `${bytes} bytes`);
+    // ...and the app still reads it
+    assert.equal((await call("GET", `/jobs/${job.id}`)).data.job.hazards.length, LIMITS.hazardsPerJob);
 });
 
 // ---------- finishing an inspection (FEAT-7) ----------
 
 const finish = (call, job) => call("POST", `/jobs/${job.id}/finish`);
 
-test("DB-28 finishing is refused while a hazard is Unaddressed or a checklist item is To review", { skip }, async () => {
+test("DB-28 finishing is refused while a hazard is Unaddressed or a checklist item is To review", async () => {
     const call = await officer();
     const job = await newJob(call);
     const j = `/jobs/${job.id}`;
@@ -628,7 +623,7 @@ test("DB-28 finishing is refused while a hazard is Unaddressed or a checklist it
     assert.equal((await finish(call, job)).status, 200, "visit notes are optional");
 });
 
-test("DB-29 finishing saves the time once: the list shows it, finishing again changes nothing, opening still works", { skip }, async () => {
+test("DB-29 finishing saves the time once: the list shows it, finishing again changes nothing, opening still works", async () => {
     const call = await officer();
     const job = await newJob(call);
     const j = `/jobs/${job.id}`;
@@ -651,7 +646,7 @@ test("DB-29 finishing saves the time once: the list shows it, finishing again ch
     assert.equal((await call("GET", j)).data.job.finishedAt, finishedAt);
 });
 
-test("DB-30 a finished inspection is read-only: every change answers 423 and changes nothing", { skip }, async () => {
+test("DB-30 a finished inspection is read-only: every change answers 423 and changes nothing", async () => {
     const call = await officer();
     const job = await newJob(call, "Locked yard");
     const j = `/jobs/${job.id}`;
@@ -673,7 +668,7 @@ test("DB-30 a finished inspection is read-only: every change answers 423 and cha
         assert.match(res.data.error, /finished/);
     }
     assert.deepEqual((await call("GET", j)).data.job, finished, "not even rev or updatedAt moved");
-    assert.equal(await Photo.countDocuments({ jobId: job.id }), 1, "no photo was saved or deleted");
+    assert.equal(await photoCount("job_id", job.id), 1, "no photo was saved or deleted");
 
     // Reading still works: the job, its photo, the list, and opening it
     assert.equal((await call("GET", `/photos/${photoId}`)).status, 200);
@@ -681,7 +676,7 @@ test("DB-30 a finished inspection is read-only: every change answers 423 and cha
     assert.equal((await call("POST", `${j}/open`)).status, 200);
 });
 
-test("DB-31 another officer still gets 404, not 423, on my finished inspection", { skip }, async () => {
+test("DB-31 another officer still gets 404, not 423, on my finished inspection", async () => {
     const me = await officer("Me");
     const other = await officer("Other");
     const job = await newJob(me);
@@ -703,7 +698,7 @@ test("DB-31 another officer still gets 404, not 423, on my finished inspection",
     }
 });
 
-test("DB-32 a finished site's name starts a numbered visit, and a visit in progress reopens", { skip }, async () => {
+test("DB-32 a finished site's name starts a numbered visit, and a visit in progress reopens", async () => {
     const call = await officer();
     const first = await newJob(call, "Oak St yard");
     await finish(call, first);
@@ -734,7 +729,7 @@ test("DB-32 a finished site's name starts a numbered visit, and a visit in progr
     assert.equal((await newJob(await officer("Other"), "Oak St yard")).label, "Oak St yard");
 });
 
-test("DB-33 adding a finished site's name from several requests at once starts one new visit", { skip }, async () => {
+test("DB-33 adding a finished site's name from several requests at once starts one new visit", async () => {
     const call = await officer();
     const first = await newJob(call, "Dock 4");
     await finish(call, first);
@@ -743,20 +738,4 @@ test("DB-33 adding a finished site's name from several requests at once starts o
     assert.equal(new Set(results.map((r) => r.data.job.id)).size, 1);
     assert.equal(results[0].data.job.label, "Dock 4 (2)");
     assert.equal((await call("GET", "/jobs")).data.jobs.length, 2);
-});
-
-test("DB-34 a job saved before finishing existed reads as open, takes changes, and can be finished", { skip }, async () => {
-    const call = await officer();
-    const job = await newJob(call);
-    // Bypasses Mongoose, so the document looks like one saved before FEAT-7: no finishedAt at all
-    await Job.collection.updateOne({ _id: new mongoose.Types.ObjectId(job.id) }, { $unset: { finishedAt: "" } });
-    assert.equal((await Job.collection.findOne({ _id: new mongoose.Types.ObjectId(job.id) })).finishedAt, undefined);
-
-    const j = `/jobs/${job.id}`;
-    assert.equal((await call("GET", j)).data.job.finishedAt, null);
-    assert.equal((await call("GET", "/jobs")).data.jobs[0].finishedAt, null);
-    assert.equal((await call("PUT", `${j}/visit-notes`, { visitNotes: "Still open" })).status, 200, "the validator doesn't require it");
-    const done = await finish(call, job);
-    assert.equal(done.status, 200);
-    assert.ok(done.data.job.finishedAt);
 });

@@ -12,7 +12,7 @@ router.use(requireAuth);
 checkIds(router, ["photoId"]);
 
 router.get("/:photoId", async (req, res) => {
-    const photo = await Photo.findOne({ _id: req.params.photoId, userId: req.userId });
+    const photo = await Photo.findMine(req.userId, req.params.photoId);
     if (!photo) return notFound(res, "Photo");
     res.set({
         "Content-Type": photo.contentType,

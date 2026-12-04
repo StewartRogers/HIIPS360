@@ -14,8 +14,8 @@ export const isFinished = (job) => Boolean(job?.finishedAt);
 // The server's hazards carry photo ids, the app's carry photo URLs. Either one counts.
 const photosOf = (hazard) => hazard.photos ?? hazard.photoIds ?? [];
 
-// A missing answer means "To review". The checklist is a plain object, or a Map on a Mongoose document.
-const answerOf = (checklist, itemId) => (checklist instanceof Map ? checklist.get(itemId) : checklist?.[itemId]);
+// A missing answer means "To review"
+const answerOf = (checklist, itemId) => checklist?.[itemId];
 
 // job: { hazards, checklist, visitNotes }. checklistItems: the job's checklist, [{ id }], from getJobChecklist(sheetIds).
 export function finishSummary(job, checklistItems = []) {

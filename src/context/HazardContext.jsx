@@ -11,7 +11,7 @@ async function toBlob(input) {
     return (await fetch(input)).blob();
 }
 
-// The current job's hazards, saved in MongoDB through the API (server/routes/jobs.js). They live inside the
+// The current job's hazards, saved in the database through the API (server/routes/jobs.js). They live inside the
 // job document, so they come from JobContext's currentJob, and every change answers with the updated job.
 // Photos are uploaded (shrunk first) and shown from /api/photos/<id>.
 //
@@ -57,23 +57,27 @@ export function HazardProvider({ children }) {
         });
     };
 
+    // One request per photo: several shrunk photos together could pass the 4.5 MB a request may carry on Vercel.
+    // Resolves to the hazard's id once at least one photo is saved, or null if none could be.
     const addPhotos = (id, inputs) => {
         if (isFinished) return Promise.resolve(null);
         return change(async () => {
-            const body = new FormData();
+            let saved = null;
             for (const input of inputs) {
+                let small;
                 try {
                     const original = await toBlob(input);
-                    const small = (await shrinkImage(original).catch(() => original)) || original;
-                    body.append("photos", small, "photo.jpg");
+                    small = (await shrinkImage(original).catch(() => original)) || original;
                 } catch {
-                    // skip a photo that cannot be read
+                    continue; // skip a photo that cannot be read
                 }
+                const body = new FormData();
+                body.append("photos", small, "photo.jpg");
+                const { job } = await api("POST", `/jobs/${jobId}/hazards/${id}/photos`, body);
+                replaceCurrentJob(job);
+                saved = id;
             }
-            if (!body.has("photos")) return null;
-            const { job } = await api("POST", `/jobs/${jobId}/hazards/${id}/photos`, body);
-            replaceCurrentJob(job);
-            return id;
+            return saved;
         });
     };
 

@@ -34,7 +34,7 @@ const { default: aiRoutes } = await import("../server/routes/ai.js");
 const MB = 1024 * 1024;
 const servers = [];
 
-// The real app needs MongoDB for sessions, so this stands in a fake session and the same error handler as app.js
+// The real app needs the database for sessions, so this stands in a fake session and the same error handler as app.js
 async function startApp(routes, { signedIn = true } = {}) {
     const app = express();
     app.use((req, res, next) => {

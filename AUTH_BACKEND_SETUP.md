@@ -2,94 +2,59 @@
 
 How to get the HIIPS360 API and database running on your own machine, so sign-in works when you run the app.
 
-The database runs **locally**: you don't need a MongoDB Atlas account. Each of us has our own database on our own laptop, so accounts you create aren't shared with the rest of the group. The only online service is Gemini, for the AI suggestions (your own key, see the README). Deploying is covered in the README's **Deploying** section.
+There's nothing to install for the database. Locally the API keeps everything in a SQLite file, `hiips360.db` in the project folder, and creates its tables itself. A hosted copy uses [Turso](https://turso.tech), which runs the same engine (libSQL), so the code is the same in both places. The only online service you need locally is Gemini, for the AI suggestions (your own key, see the README). Deploying is covered in the README's **Deploying** section.
 
 ## What's in the repo
 
 | Piece | Where | What it does |
 |---|---|---|
-| API | `server/` | Express app on port 3001: register, sign in, sign out, "who am I" |
-| Database | MongoDB on your machine | Stores users (passwords as bcrypt hashes only), sign-in sessions, and each officer's job sites, hazards and photos |
+| API | `server/` | Express app on port 3001: register, sign in, sign out, "who am I", job sites, hazards, photos |
+| Database | `hiips360.db` (created on first start) | Stores users (passwords as bcrypt hashes only), sign-in sessions, and each officer's job sites, hazards and photos |
 | Front end | `src/` | Vite on port 5173. It forwards `/api` requests to the API, so you only ever open 5173 |
-| Settings | `.env` (you create it) | Database address and the session secret. **Never commit it.** |
+| Settings | `.env` (you create it) | The session secret, and on a host the database URL and token. **Never commit it.** |
 
 ## 1. Install the prerequisites (once)
 
-1. **Node.js 22.12 or newer.** Check with `node --version`.
-2. **MongoDB Community Server 8.0.** Download the Windows `.msi` from https://www.mongodb.com/try/download/community. During the install:
-   - Choose **Complete**.
-   - Leave **Install MongoD as a Service** ticked. This makes MongoDB start by itself whenever Windows starts.
-   - Installing **MongoDB Compass** (a GUI for browsing the database) is optional but handy.
-3. **mongosh** (optional). It's the MongoDB command-line shell, useful for checking the database: https://www.mongodb.com/try/download/shell
+**Node.js 22.12 or newer.** Check with `node --version`. That's all.
 
-## 2. Make sure MongoDB is running
-
-Open PowerShell and run:
-
-```powershell
-Get-Service MongoDB
-```
-
-`Status` should be `Running`. If it says `Stopped`, you need an **administrator** PowerShell to start it. A normal window and the VS Code terminal both fail with "Access is denied". Right-click Start, choose **Terminal (Admin)**, then run:
-
-```powershell
-Set-Service MongoDB -StartupType Automatic; Start-Service MongoDB
-```
-
-You only need to do this once. After that it starts by itself whenever Windows starts.
-
-<details>
-<summary>No admin rights on your machine? Run MongoDB without the service</summary>
-
-```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\mongo-data" | Out-Null
-& "C:\Program Files\MongoDB\Server\8.0\bin\mongod.exe" --dbpath "$env:USERPROFILE\mongo-data" --bind_ip 127.0.0.1
-```
-
-Leave that window open while you work, because closing it stops the database. Your `.env` doesn't need changing.
-</details>
-
-## 3. Create your `.env` file
+## 2. Create your `.env` file
 
 From the project folder:
 
-```powershell
+```bash
 npm install
 cp .env.example .env
 ```
 
 Next, generate a session secret and put it into `.env`:
 
-```powershell
-$s = node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-(Get-Content .env) -replace '^SESSION_SECRET=.*$', "SESSION_SECRET=$s" | Set-Content .env
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-Your `.env` should end up looking like this, with your own random secret:
+Paste the output after `SESSION_SECRET=`. Your `.env` should end up looking like this, with your own random secret:
 
 ```
-MONGODB_URI=mongodb://127.0.0.1:27017/hiips360
 SESSION_SECRET=3f9c...64 hex characters...
 PORT=3001
 ```
 
 Notes:
-- **Keep `127.0.0.1`. Don't change it to `localhost`.** Node tries IPv6 first, and MongoDB on Windows only listens on IPv4, so `localhost` fails to connect.
+- **Leave `TURSO_DATABASE_URL` unset locally.** Without it the API uses `hiips360.db`. Set it only to try a hosted Turso database from your machine.
 - **Everyone uses a different secret.** Don't share yours or paste it in chat.
-- `.env` is in `.gitignore`. If `git status` ever lists it, stop and ask before committing.
+- `.env` and `*.db` are in `.gitignore`. If `git status` ever lists either, stop and ask before committing.
 - `.env` starts with a dot, so VS Code may not show it in the file explorer. Open it with **Ctrl+P**, type `.env`, then press Enter.
-- If VS Code shows the popup "An environment file is configured but terminal environment injection is disabled", ignore it. The API reads `.env` itself.
 
-## 4. Run it
+## 3. Run it
 
-```powershell
+```bash
 npm run dev:all
 ```
 
 You should see both:
 
 ```
-[api] HIIPS360 API on http://localhost:3001 (MongoDB connected)
+[api] HIIPS360 API on http://localhost:3001 (database file:hiips360.db)
 [web]   ➜  Local:   http://localhost:5173/
 ```
 
@@ -103,68 +68,37 @@ Other scripts if you need them:
 | `npm run dev` | Front end only |
 | `npm run dev:api` | API only, restarts when you edit `server/` |
 | `npm run build` then `npm run preview` | Production build, needed to test the offline/PWA behaviour |
+| `npm run db:setup` | Creates any missing tables and prints how many rows each has |
+| `npm test`, `npm run test:db` | The tests. `test:db` uses its own throwaway database file, so your data isn't touched |
 
-## 5. Check it worked (optional)
+## 4. Check it worked (optional)
 
-```powershell
-mongosh hiips360 --eval "db.users.find({}, { name: 1, email: 1 }).toArray()"
+```bash
+npm run db:setup
 ```
 
-You should see the account you just made. Each document also has a `passwordHash` starting with `$2b$`; the real password is never stored.
+`users` should show 1 row: the account you just made. Its password is stored only as a bcrypt hash starting with `$2b$`.
 
-## 6. Set up the inspection database (once)
+To look inside the file, any SQLite browser works (for example [DB Browser for SQLite](https://sqlitebrowser.org)), or `turso db shell hiips360.db` if you have the Turso CLI.
 
-Job sites, hazards, photos, the Planning checklist, visit notes and recently viewed sheets are saved in MongoDB through the API. A plain local MongoDB is enough: no replica set or other extra setup. (If you set up the `rs0` replica set for the earlier design, you can leave it. Everything still works.)
-
-1. Nothing to run: the API creates the collections, their rules and indexes itself every time it starts. To do it by hand, or to see whether collections from the old database design are left over:
-   ```cmd
-   npm run db:setup
-   ```
-   It should end with `MongoDB is ready.` If it lists collections "from the old database design", it also prints the one command that drops them. Your accounts and sessions are kept.
-2. Optional: to run the database tests, remove the `#` in front of `MONGODB_TEST_URI` in `.env` so the line reads:
-   ```
-   MONGODB_TEST_URI=mongodb://127.0.0.1:27017
-   ```
-   Then:
-   ```cmd
-   npm test
-   npm run test:db
-   ```
-   `npm run test:db` uses its own throwaway `hiips360_test_…` database and deletes it afterwards, so your data isn't touched.
-
-**After pulling new changes**, run `npm install` and restart the API. It updates the database rules and indexes without touching your data.
+**After pulling new changes**, run `npm install` and restart the API. It creates any new tables or indexes without touching your data.
 
 **Changing a limit** (hazards per job, photos per hazard, text lengths): edit the number in `server/db/limits.js`, then restart the API.
 
-**First start after this change:** the app deletes the job sites, hazards and photos that older versions kept in the browser (a one-time fresh start the team agreed on). Your account stays.
-
-**Your data stays on your laptop.** Like accounts, the job sites and hazards you record are in your own local database, and nobody else in the group sees them.
+**Your data stays on your computer.** The job sites and hazards you record are in your own `hiips360.db`, and nobody else sees them.
 
 ## Troubleshooting
 
 | You see | Fix |
 |---|---|
-| `Missing SESSION_SECRET` (or `MONGODB_URI`) when the API starts | `.env` is missing or that line is empty. Redo step 3. |
-| `Could not connect to MongoDB ... Is the MongoDB service running?` | Run `Get-Service MongoDB`. If it's stopped, see step 2. |
-| `Access is denied` when starting the service | You're not in an administrator PowerShell. See step 2. |
-| `[vite] http proxy error ... ECONNREFUSED`, or "Can't reach the HIIPS360 server" on sign-in | The API isn't running. Use `npm run dev:all`, not `npm run dev`. If you only see this in the first second after starting, the API was still connecting and you can ignore it. |
-| `EADDRINUSE :3001` or `:5173` | An old dev server is still running. Close the other terminal. If there isn't one, find the process with `Get-NetTCPConnection -LocalPort 3001 -State Listen` and stop it with `Stop-Process -Id <OwningProcess>`. Or change `PORT` in `.env`. |
+| `Missing SESSION_SECRET` when the API starts | `.env` is missing or that line is empty. Redo step 2. |
+| `Could not open the database at ...` | Locally: the project folder isn't writable. With `TURSO_DATABASE_URL` set: check the URL and `TURSO_AUTH_TOKEN` (`turso db show <name> --url`, `turso db tokens create <name>`). |
+| `[vite] http proxy error ... ECONNREFUSED`, or "Can't reach the HIIPS360 server" on sign-in | The API isn't running. Use `npm run dev:all`, not `npm run dev`. If you only see this in the first second after starting, the API was still starting and you can ignore it. |
+| `EADDRINUSE :3001` or `:5173` | An old dev server is still running. Close the other terminal, or change `PORT` in `.env`. |
 | A yellow "Couldn't reach the server, so this wasn't saved" bar under the header | The API stopped or restarted. Start it again (`npm run dev:all`), then redo the last change. |
-| "Loading your job sites…" never finishes, or "Couldn't load your job sites" | Same: the API isn't running or can't reach MongoDB. Start it and tap Try again. |
+| "Loading your job sites…" never finishes, or "Couldn't load your job sites" | Same: the API isn't running. Start it and tap Try again. |
 | You're still signed in after the API was stopped | This is intentional. The app remembers the last signed-in user on the device so officers stay signed in with no signal. |
 
 ## Resetting your local data
 
-To delete every account and session in **your own** local database:
-
-```powershell
-mongosh hiips360 --eval "db.users.deleteMany({}); db.sessions.deleteMany({})"
-```
-
-To delete **all** your local data, job sites and photos included, and start fresh:
-
-```powershell
-npx mongosh hiips360 --quiet --eval "db.dropDatabase()"
-```
-
-Then restart the API, which sets the database up again.
+Stop the API, delete `hiips360.db` (and any `hiips360.db-journal` next to it), and start the API again. It creates an empty database. Your browser may still show you as signed in until the first request answers 401.

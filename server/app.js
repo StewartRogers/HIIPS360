@@ -2,9 +2,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import session from "express-session";
-import { MongoStore } from "connect-mongo";
-import mongoose from "mongoose";
 import config from "./config.js";
+import { db, isCheckError, isUniqueError } from "./db/client.js";
+import { SqlSessionStore } from "./db/sessionStore.js";
 import authRoutes from "./routes/auth.js";
 import aiRoutes from "./routes/ai.js";
 import jobRoutes from "./routes/jobs.js";
@@ -21,8 +21,8 @@ export function createApp() {
     // Behind a proxy/host in production, so secure cookies and rate limiting see the real client
     if (config.isProduction) app.set("trust proxy", 1);
 
-    // In production this service also serves the built front end. It sits before the session
-    // so requests for static files don't read and touch the session in MongoDB.
+    // In production this service also serves the built front end (on Railway; on Vercel its CDN does). It sits
+    // before the session so requests for static files don't read and touch the session in the database.
     if (config.isProduction) app.use(express.static(DIST_DIR));
 
     app.use(express.json());
@@ -32,11 +32,7 @@ export function createApp() {
             secret: config.sessionSecret,
             resave: false,
             saveUninitialized: false,
-            store: MongoStore.create({
-                client: mongoose.connection.getClient(),
-                collectionName: "sessions",
-                ttl: SESSION_MAX_AGE_MS / 1000,
-            }),
+            store: new SqlSessionStore({ ttlMs: SESSION_MAX_AGE_MS }),
             cookie: {
                 httpOnly: true,
                 sameSite: "lax",
@@ -46,8 +42,13 @@ export function createApp() {
         }),
     );
 
-    app.get("/api/health", (req, res) => {
-        res.json({ ok: true, db: mongoose.connection.readyState === 1 ? "connected" : "disconnected" });
+    app.get("/api/health", async (req, res) => {
+        try {
+            await db.get("SELECT 1");
+            res.json({ ok: true, db: "connected" });
+        } catch {
+            res.status(503).json({ ok: false, db: "disconnected" });
+        }
     });
     app.use("/api/auth", authRoutes);
     app.use("/api/ai", aiRoutes);
@@ -75,11 +76,11 @@ export function createApp() {
         if (err.type === "entity.parse.failed") {
             return res.status(400).json({ error: "The request body isn't valid JSON." });
         }
-        // A rule in the Mongoose models or MongoDB's validator (server/db/validators.js) refused the write
-        if (err.name === "ValidationError" || err.code === 121) {
+        // models/Job.js checkJob or a CHECK constraint in the database (server/db/schema.js) refused the write
+        if (err.name === "ValidationError" || isCheckError(err)) {
             return res.status(400).json({ error: "That doesn't fit the data rules. Check the values and try again." });
         }
-        if (err.code === 11000) return res.status(409).json({ error: "That already exists." });
+        if (isUniqueError(err)) return res.status(409).json({ error: "That already exists." });
         console.error(err);
         res.status(500).json({ error: "Something went wrong on our side. Try again." });
     });
