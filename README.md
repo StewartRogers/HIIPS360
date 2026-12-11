@@ -303,7 +303,7 @@ Running it on your own computer needs Node.js and a Gemini API key. The database
 
 **Prerequisites**
 
-- Node.js 22.12 or newer
+- Node.js 24 (`.nvmrc`; `engines` is `24.x`)
 - A Gemini API key: sign in at [Google AI Studio](https://aistudio.google.com/), then **Get API key**. The free tier is enough to try it (see **Gemini free tier** below). Without a key the app runs, but sheet and hazard suggestions fail.
 
 **1. Install and configure**

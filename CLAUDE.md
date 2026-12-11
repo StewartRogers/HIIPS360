@@ -37,7 +37,7 @@ node --test --experimental-test-module-mocks tests/sheet-content.test.js
 node --test --test-name-pattern="DB-20b" tests/db/jobs-api.test.js
 ```
 
-Tests use Node's built-in `node:test` (Node 22.12+). Write a known bug as a `{ todo }` test so it shows without failing the run (none are open right now).
+Tests use Node's built-in `node:test` (Node 24, pinned by `.nvmrc` and `engines`). Write a known bug as a `{ todo }` test so it shows without failing the run (none are open right now).
 
 ### Database setup
 

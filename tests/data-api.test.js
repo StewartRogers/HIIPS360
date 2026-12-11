@@ -31,7 +31,9 @@ test("API-02 only no connection and server faults are worth retrying", () => {
     for (const status of [400, 401, 404, 409]) assert.equal(isTemporaryFailure({ status }), false, String(status));
 });
 
-test("API-03 a failed save is sent again later", async () => {
+test("API-03 a failed save is sent again later", async (t) => {
+    // Fake timers: with real ones a busy machine could miss a fixed wait and fail at random.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const queue = createSaveQueue(1, 5);
     let runs = 0;
     const save = async () => {
@@ -39,7 +41,12 @@ test("API-03 a failed save is sent again later", async () => {
         if (runs === 1) queue.retryLater("k", save);
     };
     queue.schedule("k", save);
-    await wait(40);
+    t.mock.timers.tick(1);
+    assert.equal(runs, 1, "the first save runs after the typing delay");
+    assert.equal(queue.hasWaiting(), true, "the failed save waits for a retry");
+    t.mock.timers.tick(4);
+    assert.equal(runs, 1, "the retry waits the full retry delay");
+    t.mock.timers.tick(1);
     assert.equal(runs, 2);
     assert.equal(queue.hasWaiting(), false);
 });

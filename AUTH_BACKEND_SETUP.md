@@ -15,7 +15,7 @@ There's nothing to install for the database. Locally the API keeps everything in
 
 ## 1. Install the prerequisites (once)
 
-**Node.js 22.12 or newer.** Check with `node --version`. That's all.
+**Node.js 24.** Check with `node --version`. That's all.
 
 ## 2. Create your `.env` file
 
